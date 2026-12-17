@@ -8,8 +8,8 @@ import {
   buildShipmentDeliveredExpense,
   normalizeShipmentDeliveredEvent,
   PermanentShipmentDeliveredEventError,
-  recordCodCollectionBatchExpense,
-  recordShipmentDeliveredExpenses,
+  recordCodCollectionBatchExpense as recordCodCollectionBatchExpenseWithInvalidation,
+  recordShipmentDeliveredExpenses as recordShipmentDeliveredExpensesWithInvalidation,
   selectApplicableDeliveryFee,
 } from './shipment-delivered.consumer.js';
 import type { ShipmentDeliveredEvent } from './shipment-delivered.consumer.js';
@@ -17,6 +17,36 @@ import { createJournalEntryInTransaction } from '../../modules/entries/services/
 
 const DELIVERY_COMPANY_ID = 'company-royal';
 const SHOP_ID = 'shop-1';
+const noCacheInvalidation = async (): Promise<void> => {};
+
+function recordShipmentDeliveredExpenses(
+  event: ShipmentDeliveredEvent,
+  database: Parameters<typeof recordShipmentDeliveredExpensesWithInvalidation>[1],
+  journalCreator: Parameters<typeof recordShipmentDeliveredExpensesWithInvalidation>[2],
+) {
+  return recordShipmentDeliveredExpensesWithInvalidation(
+    event,
+    database,
+    journalCreator,
+    noCacheInvalidation,
+  );
+}
+
+function recordCodCollectionBatchExpense(
+  input: Parameters<typeof recordCodCollectionBatchExpenseWithInvalidation>[0],
+  eventId: Parameters<typeof recordCodCollectionBatchExpenseWithInvalidation>[1],
+  database: Parameters<typeof recordCodCollectionBatchExpenseWithInvalidation>[2],
+  journalCreator: Parameters<typeof recordCodCollectionBatchExpenseWithInvalidation>[3],
+) {
+  return recordCodCollectionBatchExpenseWithInvalidation(
+    input,
+    eventId,
+    database,
+    journalCreator,
+    noCacheInvalidation,
+  );
+}
+
 const makeEvent = (
   shopIds: Array<string | null> = [SHOP_ID],
   deliveryId = 'delivery-1',
@@ -70,7 +100,7 @@ type Fee = {
   createdAt: Date;
 };
 
-function createDatabase(fees: Fee[]) {
+function createDatabase(fees: Fee[], transactionEvents: string[] = []) {
   const expenses = new Map<string, Record<string, unknown>>();
   const expenseOrderLinks = new Set<string>();
   const journalReferences = new Set<string>();
@@ -159,7 +189,9 @@ function createDatabase(fees: Fee[]) {
       };
 
       try {
-        return await work(transaction as unknown as Prisma.TransactionClient);
+        const result = await work(transaction as unknown as Prisma.TransactionClient);
+        transactionEvents.push('transaction-committed');
+        return result;
       } finally {
         releases.reverse().forEach((release) => release());
       }
@@ -531,6 +563,45 @@ test('customer shipping charge remains separate from Delivery Company expense', 
 
   assert.equal(expenseTotal(harness.expenses), 300);
   assert.equal(harness.journalAmounts[0][0], 300);
+});
+
+test('shipment consumer invalidates category cache after the category upsert transaction commits', async () => {
+  const events: string[] = [];
+  const harness = createDatabase([fee('per-order-fee', '300.00')], events);
+
+  await recordShipmentDeliveredExpensesWithInvalidation(
+    makeEvent(),
+    harness.database,
+    harness.journalCreator,
+    async () => {
+      events.push('invalidate');
+    },
+  );
+
+  assert.deepEqual(events, ['transaction-committed', 'invalidate']);
+});
+
+test('COD batch consumer invalidates category cache after the category upsert transaction commits', async () => {
+  const events: string[] = [];
+  const harness = createDatabase([fee('per-invoice-fee', '400.00', 'PER_INVOICE')], events);
+
+  await recordCodCollectionBatchExpenseWithInvalidation(
+    {
+      groupId: 'cod-batch-cache-test',
+      shopId: SHOP_ID,
+      deliveryCompanyId: DELIVERY_COMPANY_ID,
+      orderIds: ['ORD-CACHE-001', 'ORD-CACHE-002'],
+      effectiveAt: new Date('2026-10-09T11:00:00.000Z'),
+    },
+    'cache-test-event',
+    harness.database,
+    harness.journalCreator,
+    async () => {
+      events.push('invalidate');
+    },
+  );
+
+  assert.deepEqual(events, ['transaction-committed', 'invalidate']);
 });
 
 test('expense references include the shop and Delivery Company identity', () => {

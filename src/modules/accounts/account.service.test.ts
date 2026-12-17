@@ -5,6 +5,7 @@ import { AccountApplicationError } from './errors/account.error.js';
 import type { IAccountRepository } from './interfaces/account.repository.interface.js';
 import type { AccountInput } from './interfaces/account.types.js';
 import { AccountService } from './services/account.service.js';
+import type { AccountCache } from './services/account.service.js';
 
 const account = (overrides: Partial<Account> = {}): Account => ({
   id: 'account-1',
@@ -27,6 +28,14 @@ function repository(overrides: Partial<IAccountRepository> = {}): IAccountReposi
     findWithParentByCode: async () => null,
     create: async () => ({ ...account(), parent: null }),
     updateByCode: async () => ({ ...account(), parent: null }),
+    ...overrides,
+  };
+}
+
+function cache(overrides: Partial<AccountCache> = {}): AccountCache {
+  return {
+    getOrLoad: async (_key, _ttl, load) => load(),
+    invalidate: async () => undefined,
     ...overrides,
   };
 }
@@ -123,4 +132,154 @@ test('AccountService maps account-code uniqueness conflicts to HTTP conflict err
     service.create(validInput),
     (error: unknown) => error instanceof AccountApplicationError && error.statusCode === 409,
   );
+});
+
+test('AccountService caches account list with accounts:list', async () => {
+  let loads = 0;
+  let loadKey: string | undefined;
+  let loadTtl: number | undefined;
+  const service = new AccountService(repository({
+    list: async () => {
+      loads += 1;
+      return [{ ...account(), parent: null }];
+    },
+  }), cache({
+    getOrLoad: async (key, ttl, load) => {
+      loadKey = key;
+      loadTtl = ttl;
+      return load();
+    },
+  }));
+
+  await service.list();
+  assert.equal(loadKey, 'accounts:list');
+  assert.equal(loadTtl, 300);
+  assert.equal(loads, 1);
+});
+
+test('AccountService repeated list GET reuses cached data', async () => {
+  let loads = 0;
+  let cached: unknown;
+  const service = new AccountService(repository({
+    list: async () => {
+      loads += 1;
+      return [{ ...account(), parent: null }];
+    },
+  }), cache({
+    getOrLoad: async <T>(key: string, _ttl: number, load: () => Promise<T>): Promise<T> => {
+      if (cached !== undefined && key === 'accounts:list') return cached as T;
+      const loaded = await load();
+      cached = loaded;
+      return loaded;
+    },
+  }));
+
+  const first = await service.list();
+  const second = await service.list();
+
+  assert.deepEqual(second, first);
+  assert.equal(loads, 1);
+});
+
+test('AccountService uses separate cache keys for different account codes', async () => {
+  const keys: string[] = [];
+  const loads: string[] = [];
+  const service = new AccountService(repository({
+    findWithParentByCode: async (code) => {
+      loads.push(code);
+      return { ...account({ code }), parent: null };
+    },
+  }), cache({
+    getOrLoad: async (key, _ttl, load) => {
+      keys.push(key);
+      return load();
+    },
+  }));
+
+  await service.getByCode('1000');
+  await service.getByCode('1000/part');
+
+  assert.deepEqual(keys, [
+    'accounts:by-code:1000',
+    'accounts:by-code:1000%2Fpart',
+  ]);
+  assert.deepEqual(loads, ['1000', '1000/part']);
+});
+
+test('AccountService create invalidates cache only after a successful write', async () => {
+  let invalidations = 0;
+  const service = new AccountService(repository({
+    create: async (data) => ({ ...account({ code: String(data.code) }), parent: null }),
+  }), cache({
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  }));
+
+  await service.create(validInput);
+  assert.equal(invalidations, 1);
+});
+
+test('AccountService update invalidates cache only after a successful write', async () => {
+  let invalidations = 0;
+  const service = new AccountService(repository({
+    findByCode: async () => account(),
+    updateByCode: async () => ({ ...account(), parent: null }),
+  }), cache({
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  }));
+
+  await service.update('1000', validInput);
+  assert.equal(invalidations, 1);
+});
+
+test('AccountService toggle-status invalidates cache only after a successful write', async () => {
+  let invalidations = 0;
+  const service = new AccountService(repository({
+    findByCode: async () => account({ status: 'ACTIVE' }),
+    updateByCode: async () => ({ ...account({ status: 'INACTIVE' }), parent: null }),
+  }), cache({
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  }));
+
+  await service.toggleStatus('1000');
+  assert.equal(invalidations, 1);
+});
+
+test('AccountService database write failures do not invalidate cache or report success', async () => {
+  let invalidations = 0;
+  const service = new AccountService(repository({
+    create: async () => {
+      throw new Error('database write failed');
+    },
+  }), cache({
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  }));
+
+  await assert.rejects(service.create(validInput), /database write failed/);
+  assert.equal(invalidations, 0);
+});
+
+test('AccountService update and toggle failures do not invalidate cache', async () => {
+  let invalidations = 0;
+  const service = new AccountService(repository({
+    findByCode: async () => account(),
+    updateByCode: async () => {
+      throw new Error('database write failed');
+    },
+  }), cache({
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  }));
+
+  await assert.rejects(service.update('1000', validInput), /database write failed/);
+  await assert.rejects(service.toggleStatus('1000'), /database write failed/);
+  assert.equal(invalidations, 0);
 });

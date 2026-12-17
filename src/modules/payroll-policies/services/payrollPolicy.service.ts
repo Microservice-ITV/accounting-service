@@ -11,6 +11,36 @@ import type {
   IPayrollPolicyService,
   PayrollPolicyListResult,
 } from '../interfaces/payrollPolicy.service.interface.js';
+import { accountingCacheService } from '../../../infrastructure/cache/cache.service.js';
+
+export interface PayrollPolicyCache {
+  getOrLoad<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T>;
+  invalidate(): Promise<void>;
+}
+
+const PAYROLL_POLICY_CACHE_TTL_SECONDS = 300;
+
+function listCacheKey(filters: {
+  shopId?: string;
+  isActive?: boolean;
+  page: number;
+  perPage: number;
+}): string {
+  return `payroll-policies:list:${encodeURIComponent(JSON.stringify({
+    shopId: filters.shopId || null,
+    isActive: filters.isActive ?? null,
+    page: filters.page,
+    perPage: filters.perPage,
+  }))}`;
+}
+
+function byIdCacheKey(id: string): string {
+  return `payroll-policies:by-id:${encodeURIComponent(id)}`;
+}
+
+function activeForShopCacheKey(shopId: string): string {
+  return `payroll-policies:active:shop:${encodeURIComponent(shopId)}`;
+}
 
 function normalizeInput(input: PayrollPolicyInput): PayrollPolicyInput {
   return {
@@ -67,39 +97,58 @@ function toPolicyData(
 }
 
 export class PayrollPolicyService implements IPayrollPolicyService {
-  constructor(private readonly repository: IPayrollPolicyRepository) {}
+  constructor(
+    private readonly repository: IPayrollPolicyRepository,
+    private readonly cache: PayrollPolicyCache = accountingCacheService,
+  ) {}
 
   async list(filters: PayrollPolicyFilters = {}): Promise<PayrollPolicyListResult> {
     const { shopId, isActive, page = 1, perPage = 20 } = filters;
-    const where: Prisma.PayrollPolicyWhereInput = {};
+    return this.cache.getOrLoad(
+      listCacheKey({ shopId, isActive, page, perPage }),
+      PAYROLL_POLICY_CACHE_TTL_SECONDS,
+      async () => {
+        const where: Prisma.PayrollPolicyWhereInput = {};
 
-    if (shopId) where.shopId = shopId;
-    if (isActive !== undefined) where.isActive = isActive;
+        if (shopId) where.shopId = shopId;
+        if (isActive !== undefined) where.isActive = isActive;
 
-    const [data, total] = await Promise.all([
-      this.repository.findMany(where, (page - 1) * perPage, perPage),
-      this.repository.count(where),
-    ]);
+        const [data, total] = await Promise.all([
+          this.repository.findMany(where, (page - 1) * perPage, perPage),
+          this.repository.count(where),
+        ]);
 
-    return {
-      data,
-      meta: { total, page, perPage, totalPages: Math.ceil(total / perPage) },
-    };
+        return {
+          data,
+          meta: { total, page, perPage, totalPages: Math.ceil(total / perPage) },
+        };
+      },
+    );
   }
 
   getById(id: string): Promise<PayrollPolicyRecord | null> {
-    return this.repository.findById(id);
+    return this.cache.getOrLoad(
+      byIdCacheKey(id),
+      PAYROLL_POLICY_CACHE_TTL_SECONDS,
+      () => this.repository.findById(id),
+    );
   }
 
   getActiveForShop(shopId: string | null): Promise<PayrollPolicyRecord | null> {
     if (!shopId) return Promise.resolve(null);
-    return this.repository.findActiveForShop(shopId, new Date());
+    return this.cache.getOrLoad(
+      activeForShopCacheKey(shopId),
+      PAYROLL_POLICY_CACHE_TTL_SECONDS,
+      () => this.repository.findActiveForShop(shopId, new Date()),
+    );
   }
 
   async create(rawInput: PayrollPolicyInput): Promise<PayrollPolicyRecord> {
     const input = normalizeInput(rawInput);
     validateInput(input);
-    return this.repository.create(toPolicyData(input));
+    const created = await this.repository.create(toPolicyData(input));
+    await this.invalidateCache();
+    return created;
   }
 
   async update(
@@ -112,7 +161,9 @@ export class PayrollPolicyService implements IPayrollPolicyService {
     const input = normalizeInput({ ...existing, ...rawInput } as PayrollPolicyInput);
     validateInput(input);
 
-    return this.repository.update(id, toPolicyData(input));
+    const updated = await this.repository.update(id, toPolicyData(input));
+    await this.invalidateCache();
+    return updated;
   }
 
   async delete(id: string): Promise<boolean> {
@@ -120,6 +171,15 @@ export class PayrollPolicyService implements IPayrollPolicyService {
     if (!existing) return false;
 
     await this.repository.delete(id);
+    await this.invalidateCache();
     return true;
+  }
+
+  private async invalidateCache(): Promise<void> {
+    try {
+      await this.cache.invalidate();
+    } catch (error) {
+      console.warn('[PAYROLL_POLICY_CACHE_INVALIDATE_FAILED] Database write succeeded', error);
+    }
   }
 }

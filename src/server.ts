@@ -25,6 +25,9 @@ import {
   closeInvoiceProjectionConsumer,
   startInvoiceProjectionConsumer,
 } from './infrastructure/rabbitmq/invoice-projection.consumer.js';
+import { accountingCacheService } from './infrastructure/cache/cache.service.js';
+
+accountingCacheService.initialize();
 
 const server = app.listen(config.port, () => {
   console.log(`${config.appName} running on port ${config.port}`);
@@ -71,6 +74,7 @@ const shutdown = async () => {
     closeInventoryValuationConsumer(),
     closeInvoiceProjectionConsumer(),
     closeJournalEntryOutboxPublisher(),
+    accountingCacheService.close(),
     new Promise<void>((resolve) => server.close(() => resolve())),
   ]);
 

@@ -1,4 +1,5 @@
 import prisma from '../lib/prisma.js';
+import { accountingCacheService } from '../infrastructure/cache/cache.service.js';
 
 type AccountType = 'ASSET' | 'LIABILITY' | 'EQUITY' | 'INCOME' | 'EXPENSE';
 
@@ -79,6 +80,42 @@ async function ensureExpenseCategory(category: {
   });
 }
 
+export async function seedAccounts(
+  accounts: typeof defaultAccounts = defaultAccounts,
+  ensure: (account: typeof defaultAccounts[number]) => Promise<unknown> = ensureAccount,
+  invalidate: () => Promise<void> = () => accountingCacheService.invalidate(),
+): Promise<void> {
+  let accountWriteSucceeded = false;
+  try {
+    for (const account of accounts) {
+      await ensure(account);
+      accountWriteSucceeded = true;
+    }
+  } finally {
+    if (accountWriteSucceeded) {
+      await invalidate();
+    }
+  }
+}
+
+export async function seedExpenseCategories(
+  categories: typeof defaultExpenseCategories = defaultExpenseCategories,
+  ensure: (category: typeof defaultExpenseCategories[number]) => Promise<unknown> = ensureExpenseCategory,
+  invalidate: () => Promise<void> = () => accountingCacheService.invalidate(),
+): Promise<void> {
+  let categoryWriteSucceeded = false;
+  try {
+    for (const category of categories) {
+      await ensure(category);
+      categoryWriteSucceeded = true;
+    }
+  } finally {
+    if (categoryWriteSucceeded) {
+      await invalidate();
+    }
+  }
+}
+
 export async function seedRequiredMasterData() {
   if (!shouldSeedRequiredMasterData()) {
     console.log(
@@ -87,13 +124,8 @@ export async function seedRequiredMasterData() {
     return;
   }
 
-  for (const account of defaultAccounts) {
-    await ensureAccount(account);
-  }
-
-  for (const category of defaultExpenseCategories) {
-    await ensureExpenseCategory(category);
-  }
+  await seedAccounts();
+  await seedExpenseCategories();
 
   console.log(
     'Accounting seed complete: required chart-of-account and expense-category data was ensured.',

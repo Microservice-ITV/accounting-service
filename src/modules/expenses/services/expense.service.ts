@@ -8,6 +8,14 @@ import { ExpenseAuthorizationPolicy } from '../policies/expense-authorization.po
 import type { IExpenseRepository } from '../interfaces/expense.repository.interface.js';
 import type { IExpenseService } from '../interfaces/expense.service.interface.js';
 import type { CreateExpenseInput, ExpenseAuthContext, ExpenseCategoryInput, ExpenseListStatus } from '../dto/expense.dto.js';
+import { accountingCacheService, MAX_CACHE_TTL_SECONDS } from '../../../infrastructure/cache/cache.service.js';
+
+export interface ExpenseCategoryCache {
+  getOrLoad<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T>;
+  invalidate(): Promise<void>;
+}
+
+const EXPENSE_CATEGORY_LIST_CACHE_KEY = 'expense-categories:list:global';
 
 function isExpenseReferenceCollision(error: unknown): boolean {
   if (!(error instanceof Prisma.PrismaClientKnownRequestError) || error.code !== 'P2002') {
@@ -37,20 +45,27 @@ export class ExpenseService implements IExpenseService {
   constructor(
     private readonly expenseRepository: IExpenseRepository,
     private readonly authorizationPolicy = new ExpenseAuthorizationPolicy(),
+    private readonly cache: ExpenseCategoryCache = accountingCacheService,
   ) {}
 
   listExpenseCategories() {
-    return this.expenseRepository.listExpenseCategories();
+    return this.cache.getOrLoad(
+      EXPENSE_CATEGORY_LIST_CACHE_KEY,
+      MAX_CACHE_TTL_SECONDS,
+      () => this.expenseRepository.listExpenseCategories(),
+    );
   }
 
   async createExpenseCategory(input: ExpenseCategoryInput) {
     try {
-      return await this.expenseRepository.createExpenseCategory({
+      const category = await this.expenseRepository.createExpenseCategory({
         code: input.code.trim(),
         name: input.name.trim(),
         description: input.description?.trim() || null,
         status: input.status?.trim() || EXPENSE_CONFIG.defaults.categoryStatus,
       });
+      await this.invalidateExpenseCategoryCache();
+      return category;
     } catch (error) {
       mapCategoryWriteError(error);
     }
@@ -58,12 +73,14 @@ export class ExpenseService implements IExpenseService {
 
   async updateExpenseCategory(id: string, input: ExpenseCategoryInput) {
     try {
-      return await this.expenseRepository.updateExpenseCategory(id, {
+      const category = await this.expenseRepository.updateExpenseCategory(id, {
         code: input.code.trim(),
         name: input.name.trim(),
         description: input.description?.trim() || null,
         status: input.status?.trim() || EXPENSE_CONFIG.defaults.categoryStatus,
       });
+      await this.invalidateExpenseCategoryCache();
+      return category;
     } catch (error) {
       mapCategoryWriteError(error);
     }
@@ -71,9 +88,19 @@ export class ExpenseService implements IExpenseService {
 
   async deleteExpenseCategory(id: string) {
     try {
-      return await this.expenseRepository.deleteExpenseCategory(id);
+      const category = await this.expenseRepository.deleteExpenseCategory(id);
+      await this.invalidateExpenseCategoryCache();
+      return category;
     } catch (error) {
       mapCategoryWriteError(error);
+    }
+  }
+
+  private async invalidateExpenseCategoryCache(): Promise<void> {
+    try {
+      await this.cache.invalidate();
+    } catch (error) {
+      console.warn('[EXPENSE_CATEGORY_CACHE_INVALIDATE_FAILED] Database write succeeded', error);
     }
   }
 
