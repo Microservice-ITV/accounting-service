@@ -9,8 +9,42 @@ import { buildExpenseReferenceId, expenseReferencePrefixForDate } from './helper
 import { validateReceiptImage } from './helpers/receipt-validator.js';
 import { ExpenseAuthorizationPolicy } from './policies/expense-authorization.policy.js';
 import { ExpenseRepository } from './repositories/expense.repository.js';
-import { ExpenseService } from './services/expense.service.js';
-import type { ExpenseDbClient } from './interfaces/expense.repository.interface.js';
+import { ExpenseService, type ExpenseCategoryCache } from './services/expense.service.js';
+import type {
+  ExpenseCategoryRecord,
+  ExpenseDbClient,
+} from './interfaces/expense.repository.interface.js';
+import { CacheService } from '../../infrastructure/cache/cache.service.js';
+
+const expenseCategory: ExpenseCategoryRecord = {
+  id: 'category-1',
+  code: 'OFFICE',
+  name: 'Office',
+  description: null,
+  status: 'ACTIVE',
+  statusDomain: 'EXPENSE_CATEGORY',
+  createdAt: new Date('2026-01-01T00:00:00.000Z'),
+  updatedAt: new Date('2026-01-01T00:00:00.000Z'),
+};
+
+class TestExpenseCategoryCache implements ExpenseCategoryCache {
+  readonly keys: Array<{ key: string; ttlSeconds: number }> = [];
+  readonly values = new Map<string, unknown>();
+  invalidations = 0;
+
+  async getOrLoad<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+    this.keys.push({ key, ttlSeconds });
+    if (this.values.has(key)) return this.values.get(key) as T;
+    const value = await load();
+    this.values.set(key, value);
+    return value;
+  }
+
+  async invalidate(): Promise<void> {
+    this.invalidations += 1;
+    this.values.clear();
+  }
+}
 
 test('expense reference generator uses the configured prefix and sequence length', () => {
   const date = new Date(2025, 0, 2);
@@ -190,6 +224,143 @@ test('expense repository applies status filters within the authorized shop or pl
       orderBy: { createdAt: 'desc' },
     },
   ]);
+});
+
+test('expense category list caches misses and hits under the global key for 300 seconds', async () => {
+  const cache = new TestExpenseCategoryCache();
+  let listCalls = 0;
+  const repository = new Proxy(new ExpenseRepository(), {
+    get(target, property, receiver) {
+      if (property === 'listExpenseCategories') {
+        return async () => {
+          listCalls += 1;
+          return [expenseCategory];
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const service = new ExpenseService(repository, undefined, cache);
+
+  const first = await service.listExpenseCategories();
+  const second = await service.listExpenseCategories();
+
+  assert.deepEqual(second, first);
+  assert.equal(listCalls, 1);
+  assert.deepEqual(cache.keys, [
+    { key: 'expense-categories:list:global', ttlSeconds: 300 },
+    { key: 'expense-categories:list:global', ttlSeconds: 300 },
+  ]);
+});
+
+test('expense category writes invalidate the global list after each successful write', async () => {
+  const events: string[] = [];
+  const repository = new Proxy(new ExpenseRepository(), {
+    get(target, property, receiver) {
+      if (property === 'createExpenseCategory') {
+        return async () => {
+          events.push('create');
+          return expenseCategory;
+        };
+      }
+      if (property === 'updateExpenseCategory') {
+        return async () => {
+          events.push('update');
+          return expenseCategory;
+        };
+      }
+      if (property === 'deleteExpenseCategory') {
+        return async () => {
+          events.push('delete');
+          return expenseCategory;
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const cache: ExpenseCategoryCache = {
+    getOrLoad: (_key, _ttlSeconds, load) => load(),
+    invalidate: async () => {
+      events.push('invalidate');
+    },
+  };
+  const service = new ExpenseService(repository, undefined, cache);
+
+  await service.createExpenseCategory({ code: 'OFFICE', name: 'Office' });
+  await service.updateExpenseCategory('category-1', { code: 'OFFICE', name: 'Office' });
+  await service.deleteExpenseCategory('category-1');
+
+  assert.deepEqual(events, [
+    'create', 'invalidate',
+    'update', 'invalidate',
+    'delete', 'invalidate',
+  ]);
+});
+
+test('expense category database write failures do not invalidate or report success', async () => {
+  let invalidations = 0;
+  const repository = new Proxy(new ExpenseRepository(), {
+    get(target, property, receiver) {
+      if (property === 'createExpenseCategory') {
+        return async () => {
+          throw new Error('database write failed');
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const cache: ExpenseCategoryCache = {
+    getOrLoad: (_key, _ttlSeconds, load) => load(),
+    invalidate: async () => {
+      invalidations += 1;
+    },
+  };
+  const service = new ExpenseService(repository, undefined, cache);
+
+  await assert.rejects(
+    service.createExpenseCategory({ code: 'OFFICE', name: 'Office' }),
+    /database write failed/,
+  );
+  assert.equal(invalidations, 0);
+});
+
+test('expense category list falls back to the repository when Redis is unavailable', async () => {
+  let listCalls = 0;
+  const repository = new Proxy(new ExpenseRepository(), {
+    get(target, property, receiver) {
+      if (property === 'listExpenseCategories') {
+        return async () => {
+          listCalls += 1;
+          return [expenseCategory];
+        };
+      }
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const service = new ExpenseService(
+    repository,
+    undefined,
+    new CacheService(async () => null),
+  );
+
+  assert.deepEqual(await service.listExpenseCategories(), [expenseCategory]);
+  assert.deepEqual(await service.listExpenseCategories(), [expenseCategory]);
+  assert.equal(listCalls, 2);
+});
+
+test('expense category cache is global because categories have no shop or tenant scope', async () => {
+  const cache = new TestExpenseCategoryCache();
+  const repository = new Proxy(new ExpenseRepository(), {
+    get(target, property, receiver) {
+      if (property === 'listExpenseCategories') return async () => [expenseCategory];
+      return Reflect.get(target, property, receiver);
+    },
+  });
+  const service = new ExpenseService(repository, undefined, cache);
+
+  await service.listExpenseCategories();
+
+  assert.equal(cache.keys[0]?.key, 'expense-categories:list:global');
 });
 
 test('expense service serializes the approval timestamp as UTC ISO without changing the expense date', async () => {

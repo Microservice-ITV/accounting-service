@@ -6,6 +6,7 @@ export const config = {
   port: Number(process.env.PORT || 4005),
   appName: process.env.APP_NAME || 'Accounting Service',
   databaseUrl: process.env.DATABASE_URL || 'postgresql://postgres:postgres@localhost:5433/accounting_service?schema=public',
+  redisUrl: process.env.REDIS_URL?.trim() || undefined,
   rabbitmqUrl: process.env.RABBITMQ_URL || 'amqp://guest:guest@localhost:5673',
   rabbitmqExchange: process.env.RABBITMQ_EXCHANGE || 'order_events',
   rabbitmqPaymentCompletedKey: process.env.RABBITMQ_PAYMENT_COMPLETED_KEY || 'payment.completed',

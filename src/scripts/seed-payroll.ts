@@ -1,4 +1,5 @@
 import prisma from '../lib/prisma.js';
+import { accountingCacheService } from '../infrastructure/cache/cache.service.js';
 
 const MAIN_STORE_ID = '00468bc2-856e-4852-9e38-2609acb7e6cd';
 const TAX_RATE = 0.1;
@@ -98,6 +99,19 @@ async function ensureDefaultPolicy() {
   return existing
     ? prisma.payrollPolicy.update({ where: { id: existing.id }, data })
     : prisma.payrollPolicy.create({ data: { ...data, name } });
+}
+
+export async function writePayrollPolicyAndInvalidate<T>(
+  write: () => Promise<T>,
+  invalidate: () => Promise<void> = () => accountingCacheService.invalidate(),
+): Promise<T> {
+  const result = await write();
+  try {
+    await invalidate();
+  } catch (error) {
+    console.warn('[PAYROLL_POLICY_CACHE_INVALIDATE_FAILED] Seed policy write succeeded', error);
+  }
+  return result;
 }
 
 async function refreshRunTotals(runId: string) {
@@ -439,7 +453,7 @@ async function seedDraftRun(policyId: string, suffix: string) {
 }
 
 export async function seedPayrollDemoData() {
-  const policy = await ensureDefaultPolicy();
+  const policy = await writePayrollPolicyAndInvalidate(ensureDefaultPolicy);
 
   await seedRun(policy.id, 'DEMO1', -1, 'PAID');
   await seedRun(policy.id, 'DEMO2', 0, 'UNDER_REVIEW');

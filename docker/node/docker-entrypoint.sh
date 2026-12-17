@@ -10,9 +10,10 @@ if [ -z "${ORDER_SERVICE_API_KEY:-}" ]; then
   exit 1
 fi
 
-echo "Checking DATABASE_URL..."
+echo "Checking DATABASE_URL..." 
 
-echo "DB (shell): $DATABASE_URL"
+# echo "DB (shell): $DATABASE_URL"
+echo "DATABASE_URL is configured"
 
 if [ -z "$DATABASE_URL" ]; then
   echo "DATABASE_URL is missing!"

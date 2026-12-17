@@ -6,6 +6,7 @@ import { z } from 'zod';
 import prisma from '../../lib/prisma.js';
 import { createJournalEntryInTransaction } from '../../modules/entries/services/entry.service.js';
 import { ExpenseRepository } from '../../modules/expenses/repositories/expense.repository.js';
+import { accountingCacheService } from '../cache/cache.service.js';
 import { config } from '../../config/index.js';
 import { recordCodDeliveryCollectionJournal } from '../../modules/entries/cod-lifecycle.service.js';
 
@@ -62,6 +63,18 @@ export type DeliveryExpenseInput = {
   description: string;
   deliveryExpenseGroupId?: string;
 };
+
+type ExpenseCategoryCacheInvalidator = () => Promise<void>;
+
+async function invalidateExpenseCategoryCache(
+  invalidate: ExpenseCategoryCacheInvalidator,
+): Promise<void> {
+  try {
+    await invalidate();
+  } catch (error) {
+    console.warn('[EXPENSE_CATEGORY_CACHE_INVALIDATE_FAILED] Database write succeeded', error);
+  }
+}
 
 export function buildShipmentDeliveredExpense(event: ShipmentDeliveredEvent): DeliveryExpenseInput {
   const delivery = event.data.delivery;
@@ -252,9 +265,11 @@ export async function recordShipmentDeliveredExpenses(
   event: ShipmentDeliveredEvent,
   database: Pick<typeof prisma, '$transaction'> = prisma,
   journalCreator: typeof createJournalEntryInTransaction = createJournalEntryInTransaction,
+  invalidateCategories: ExpenseCategoryCacheInvalidator = () => accountingCacheService.invalidate(),
 ): Promise<void> {
   const input = buildShipmentDeliveredExpense(event);
   const expenseRepository = new ExpenseRepository();
+  let categoryWasUpserted = false;
 
   await database.$transaction(async (tx) => {
     const possibleReferences = getCandidateDeliveryExpenseReferences(input);
@@ -291,6 +306,7 @@ export async function recordShipmentDeliveredExpenses(
           },
           select: { id: true },
         });
+        categoryWasUpserted = true;
 
         expense = await expenseRepository.upsertExpense({
           expenseNo,
@@ -338,6 +354,10 @@ export async function recordShipmentDeliveredExpenses(
       ],
     }, tx);
   });
+
+  if (categoryWasUpserted) {
+    await invalidateExpenseCategoryCache(invalidateCategories);
+  }
 }
 
 export type DeliveryExpenseBatchInput = {
@@ -353,6 +373,7 @@ export async function recordCodCollectionBatchExpense(
   eventId: string,
   database: Pick<typeof prisma, '$transaction'> = prisma,
   journalCreator: typeof createJournalEntryInTransaction = createJournalEntryInTransaction,
+  invalidateCategories: ExpenseCategoryCacheInvalidator = () => accountingCacheService.invalidate(),
 ): Promise<void> {
   const normalizedOrderIds = input.orderIds.map((orderId) => orderId.trim());
   const orderIds = [...new Set(normalizedOrderIds)];
@@ -368,6 +389,7 @@ export async function recordCodCollectionBatchExpense(
   }
 
   const expenseRepository = new ExpenseRepository();
+  let categoryWasUpserted = false;
   await database.$transaction(async (tx) => {
     const feeLookupInput: DeliveryExpenseInput = {
       orderId: orderIds[0],
@@ -424,6 +446,7 @@ export async function recordCodCollectionBatchExpense(
         },
         select: { id: true },
       });
+      categoryWasUpserted = true;
 
       expense = await expenseRepository.upsertExpense({
         expenseNo,
@@ -473,6 +496,10 @@ export async function recordCodCollectionBatchExpense(
       ],
     }, tx);
   });
+
+  if (categoryWasUpserted) {
+    await invalidateExpenseCategoryCache(invalidateCategories);
+  }
 }
 
 let connection: ChannelModel | null = null;

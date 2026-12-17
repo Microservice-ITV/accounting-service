@@ -15,6 +15,7 @@ services:
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
       RUN_SEED: ${RUN_SEED:-true}
       ACCOUNTING_ENABLE_SEED: ${ACCOUNTING_ENABLE_SEED:-true}
+      REDIS_URL: redis://accounting-redis:6379
       AUTH_SERVICE_BASE_URL: http://authservice-nginx/api/v1
       EMPLOYEE_SERVICE_BASE_URL: ${EMPLOYEE_SERVICE_BASE_URL:-http://employeeservice-nginx/api/v1}
       EMPLOYEE_SERVICE_INTERNAL_KEY: ${EMPLOYEE_SERVICE_INTERNAL_KEY}
@@ -45,6 +46,29 @@ services:
     networks:
       - accounting-network
       - itv-network
+
+  accounting-redis:
+    image: redis:7-alpine
+    container_name: accounting-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    networks:
+      - accounting-network
 
   accounting-db:
     image: postgres:16
